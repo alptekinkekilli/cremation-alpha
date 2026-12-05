@@ -117,7 +117,7 @@ body {
 		<script>
 (function () {
   const PARTS = {"index.wasm": ["index.wasm.gz.part0.wasm"], "index.pck": ["index.pck.gz.part0.wasm", "index.pck.gz.part1.wasm", "index.pck.gz.part2.wasm", "index.pck.gz.part3.wasm", "index.pck.gz.part4.wasm"]};
-  const SIZES = {"index.wasm.gz.part0.wasm": 10054758, "index.pck.gz.part0.wasm": 50000000, "index.pck.gz.part1.wasm": 50000000, "index.pck.gz.part2.wasm": 50000000, "index.pck.gz.part3.wasm": 50000000, "index.pck.gz.part4.wasm": 9820701};
+  const SIZES = {"index.wasm.gz.part0.wasm": 10054758, "index.pck.gz.part0.wasm": 50000000, "index.pck.gz.part1.wasm": 50000000, "index.pck.gz.part2.wasm": 50000000, "index.pck.gz.part3.wasm": 50000000, "index.pck.gz.part4.wasm": 11439114};
   window.__loadDone = 0;
   window.__loadTotal = Object.values(SIZES).reduce(function (a, b) { return a + b; }, 0);
   window.__loadError = '';
@@ -312,6 +312,75 @@ body {
 })();
 </script>
 <script>
+// The game's shader programs, linked in the background while the page downloads the game (red web of 2026-12-05, docs/state/web_hitch_fix.md).
+// The web renderer (gl_compatibility) compiles a shader program the first time it draws with it, on the page's only thread: a cold first visit
+// waited about 22 s for the ships' film on a Mac and stuttered 0.4-1 s in play. The browser keeps every program it has linked in a cache of its own
+// (a reload of the same build opened in 4 s), and that cache does not care which context linked it. So a Web Worker links the programs the game
+// was seen to use (index.shaders.wasm: gzip of a JSON list made by tools/release/web_shader_list.py from recordings of every stage), each on its own
+// OffscreenCanvas, while the page loads; the game's own links then find them. Measured on this Mac, departure cold: 25.7 s -> 5.5 s.
+// A list that does not match this device's shader texts costs only the worker's time. Off with ?noprecompile=1, or where a browser has no
+// Worker, OffscreenCanvas WebGL2 or DecompressionStream. The measuring page (perf_log_server.py) sets window.__perfTiny: the same constant is put
+// into every frag_color the worker links, as the page does to the game's.
+(function () {
+  if (/[?&]noprecompile=1\b/.test(location.search)) return;
+  if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof DecompressionStream === 'undefined') return;
+  const code = function () {
+    onmessage = async function (e) {
+      const d = e.data;
+      const t0 = performance.now();
+      const say = function (o) { o.ms = Math.round(performance.now() - t0); postMessage(o); };
+      say({n: 0, stage: 'started'});
+      try {
+        const response = await fetch(d.url);
+        if (!response.ok) { say({done: true, error: 'http ' + response.status}); return; }
+        const list = JSON.parse(await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).text());
+        say({n: 0, stage: 'list', of: list.programs.length, ready: list.ready || 0});
+        const gl = new OffscreenCanvas(1, 1).getContext('webgl2');
+        if (!gl) { say({done: true, error: 'no webgl2 in a worker'}); return; }
+        (list.exts || []).forEach(function (n) { try { gl.getExtension(n); } catch (x) {} });
+        const text = function (i) { return list.texts[i].map(function (l) { return list.lines[l]; }).join('\n'); };
+        const nonce = function (src) { return (d.tiny && src.indexOf('frag_color') >= 0) ? src.replace(/\bfrag_color = ([^;]*);/g, 'frag_color = ' + d.tiny + ' + ($1);') : src; };
+        let n = 0, fails = 0, batch = [];
+        const flush = function () {
+          batch.forEach(function (b) {
+            if (!gl.getProgramParameter(b[0], gl.LINK_STATUS)) fails++;
+            if (!d.keep) { gl.deleteProgram(b[0]); gl.deleteShader(b[1]); gl.deleteShader(b[2]); }
+          });
+          batch = [];
+        };
+        for (const p of list.programs) {
+          const v = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(v, nonce(text(p[0]))); gl.compileShader(v);
+          const f = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(f, nonce(text(p[1]))); gl.compileShader(f);
+          const prog = gl.createProgram(); gl.attachShader(prog, v); gl.attachShader(prog, f);
+          (p[2] || []).forEach(function (a) { gl.bindAttribLocation(prog, a[0], a[1]); });
+          if (p[3]) gl.transformFeedbackVaryings(prog, p[3].v, p[3].m);
+          gl.linkProgram(prog);
+          batch.push([prog, v, f]);
+          n++;
+          if (batch.length >= 8) { flush(); say({n: n, of: list.programs.length, ready: list.ready || 0}); }
+        }
+        flush();
+        say({done: true, n: n, fails: fails, ready: list.ready || 0});
+      } catch (err) { say({done: true, error: String(err)}); }
+    };
+  };
+  try {
+    const worker = new Worker(URL.createObjectURL(new Blob(['(' + code.toString() + ')();'], {type: 'text/javascript'})));
+    window.__shaderPrecompile = {n: 0, ready: 0, at: performance.now()};
+    worker.onmessage = function (e) {
+      e.data.at = performance.now();
+      window.__shaderPrecompile = e.data;
+      if (e.data.stage) console.log('SHADERPRE ' + e.data.stage + ' at ' + e.data.ms + ' ms' + (e.data.of ? ', ' + e.data.of + ' programs' : ''));
+      if (e.data.n && e.data.n % 128 === 0) console.log('SHADERPRE ' + e.data.n + ' of ' + e.data.of + ' at ' + e.data.ms + ' ms');
+      if (e.data.done) { console.log('SHADERPRE ' + (e.data.error ? 'failed: ' + e.data.error : 'linked ' + e.data.n + ' programs, ' + e.data.fails + ' failed') + ' in ' + e.data.ms + ' ms'); worker.terminate(); }
+    };
+    window.__shaderPrecompileStop = function () { worker.terminate(); window.__shaderPrecompile = {done: true, error: 'given up'}; console.log('SHADERPRE given up'); };
+    worker.onerror = function (e) { console.log('SHADERPRE worker error: ' + (e.message || e)); window.__shaderPrecompile = {done: true, error: 'worker'}; };
+    worker.postMessage({url: new URL('index.shaders.wasm', location.href).href, tiny: window.__perfTiny || '', keep: /[?&]precompile_keep=1\b/.test(location.search)});
+  } catch (err) { console.log('SHADERPRE not started: ' + err); }
+})();
+</script>
+<script>
 // The web page's menu (the user's q634 `html_menu_web` of 2026-11-12: title, the stage's line, START, SETTINGS, CONTROLS, the engine
 // loading behind; and their order of 2026-11-13: "yeniden başlatma menüsü yok bir de her bölümde başla diye bir buton olması lazım. bu
 // sesin de tıklamayla önce gelmesini sağlar"). The game waits paused (scripts/ui/web_gate.gd) until START; START is also the first tap a
@@ -492,13 +561,33 @@ body {
   function restart() { call('restart'); hide(); }
   function openPause() { if (!started) return; call('pause', true); mode = 'pause'; panel = ''; wrap.style.display = 'flex'; menuBtn.style.display = 'none'; render(); }
 
+  // START waits for the engine AND for the background worker's shader programs (tools/release/pages/shader_precompile.js): while the worker
+  // links, the game's own links queue behind it in the browser's GPU process (a START at 39 percent: the ships' film still waited 25 s, as with no
+  // worker; after it: 5.4 s). The worker runs while the game downloads, so the wait it adds is what it needs beyond the download.
+  // A worker that has failed, finished, or not moved for 20 s does not hold START.
+  let engine = false;
+  function shadersReady() {
+    const s = window.__shaderPrecompile;
+    if (!s || s.done || (s.ready > 0 && s.n >= s.ready)) return true;
+    if (performance.now() - (s.at || 0) <= 20000) return false;
+    if (window.__shaderPrecompileStop) window.__shaderPrecompileStop();  // (given up: a worker still linking would make the game's own links wait)
+    return true;
+  }
   function stageRows(id) { const s = PAGE.stages[id] || PAGE.stages['default']; if (!s) return; PC = s.pc; PHONE = s.phone; if (panel === 'controls') fillBox(); }
   window.__cremationStage = function (id) { window.__stage = id; stageRows(id); };
   stageRows('default');
-  window.__cremationReady = function () { ready = true; render(); };
+  window.__cremationReady = function () { engine = true; ready = shadersReady(); render(); };
   document.addEventListener('visibilitychange', function () { if (document.hidden && started && wrap.style.display === 'none') openPause(); });
   const loading = setInterval(function () {
     if (ready) { clearInterval(loading); return; }
+    if (engine) {
+      if (shadersReady()) { ready = true; render(); clearInterval(loading); return; }
+      const s = window.__shaderPrecompile;
+      const g = s && s.ready > 0 ? Math.min(1, (s.n || 0) / s.ready) : 0;
+      fill.style.width = (100 * g).toFixed(1) + '%';
+      status.textContent = 'PREPARING ' + Math.round(100 * g) + '%';
+      return;
+    }
     let f = 0;
     if (window.__loadTotal > 0) f = Math.min(1, window.__loadDone / window.__loadTotal);
     else { const p = document.getElementById('status-progress'); if (p && p.max > 0) f = p.value / p.max; }
@@ -511,7 +600,7 @@ body {
 </script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":["--"],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":235101636,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":["--"],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":236797324,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 window.__audioMode = 'stream';
 if (/[?&]ses=sample\b/.test(location.search)) { window.__audioMode = 'sample'; }
 else { GODOT_CONFIG.args.push('--audio=stream'); }
